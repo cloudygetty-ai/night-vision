@@ -64,7 +64,7 @@ function useDetector(enabled) {
         setState('warming')
         await warmup(m, (w, h) => {
           const c = document.createElement('canvas'); c.width = w; c.height = h
-          const x = c.getContext('2d'); x.fillStyle = '#222'; x.fillRect(0, 0, w, h)
+          const x = c.getContext('2d', { willReadFrequently: true }); x.fillStyle = '#222'; x.fillRect(0, 0, w, h)
           return c
         })
         if (!dead) { model.current = m; setState('ready') }
@@ -429,6 +429,14 @@ export default function App() {
   useEffect(() => {
     if (!ai || aiState !== 'ready') { setDets([]); return }
     const small = document.createElement('canvas')
+    // willReadFrequently: model.detect() reads this canvas's pixels back every
+    // tick (coco-ssd's tf.browser.fromPixels does a getImageData-style read).
+    // Without this hint, Safari re-backs the canvas between GPU and software
+    // storage on every readback instead of keeping one software buffer —
+    // extra allocation/copy churn on every single detection tick, which is
+    // exactly the kind of thing that adds up to real memory pressure on iOS
+    // while the renderer is already holding its own large GPU buffers.
+    const smallCtx = small.getContext('2d', { willReadFrequently: true })
     let busy = false
     const id = setInterval(async () => {
       const v = videoRef.current
@@ -436,7 +444,7 @@ export default function App() {
       busy = true
       try {
         small.width = 320; small.height = Math.round(320 * v.videoHeight / v.videoWidth)
-        small.getContext('2d').drawImage(v, 0, 0, small.width, small.height)
+        smallCtx.drawImage(v, 0, 0, small.width, small.height)
         const preds = await model.current.detect(small, 8, 0.45)
         const d = preds.map(p => ({
           label: p.class, score: p.score,
