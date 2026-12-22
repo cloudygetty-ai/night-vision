@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { MODES, createRenderer, videoToScreen } from './gl.js'
+import { joinCast } from './cast.js'
 import { createMotion, createAligner, vault, stamp, sha256, beep, recorderType, shareBlob, download, dataUrlToBlob,
-         fitCanvas, pickBitrate, resLabel, autoExposure, qualityGovernor, memoryScale, initDetector, warmup } from './engine.js'
+         fitCanvas, pickBitrate, resLabel, autoExposure, qualityGovernor, memoryScale, initDetector, warmup,
+         rankCameraModes, captureSize, usablePixels } from './engine.js'
 import { Sheet, Btn, Section, Toggle, Slider, Tool, FONT, DISPLAY, PANEL } from './ui.jsx'
 import { initWatchBridge } from './watchBridge.js'
 
@@ -24,7 +26,7 @@ function useCamera(facing, attempt) {
       try {
         s = await navigator.mediaDevices.getUserMedia({
           audio: false,
-          video: { facingMode: { ideal: facing }, width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30 } },
+          video: { facingMode: { ideal: facing }, width: { ideal: 4032 }, height: { ideal: 3024 }, frameRate: { ideal: 30 } },
         })
         if (!live) { s.getTracks().forEach(t => t.stop()); return }
         setStream(s)
@@ -62,7 +64,7 @@ function useDetector(enabled) {
         setState('warming')
         await warmup(m, (w, h) => {
           const c = document.createElement('canvas'); c.width = w; c.height = h
-          const x = c.getContext('2d'); x.fillStyle = '#222'; x.fillRect(0, 0, w, h)
+          const x = c.getContext('2d', { willReadFrequently: true }); x.fillStyle = '#222'; x.fillRect(0, 0, w, h)
           return c
         })
         if (!dead) { model.current = m; setState('ready') }
@@ -90,6 +92,7 @@ export default function App() {
   const [vaultOn, setVaultOn] = useState(true)
   const [quality, setQuality] = useState('ULTRA')
   const [agc, setAgc] = useState(true)
+  const [bsp, setBsp] = useState(0)        // bright source protection, 0..1
   const [adaptive, setAdaptive] = useState(true)
   const [govScale, setGovScale] = useState(1)
   const [preset, setPreset] = useState(null)
@@ -119,9 +122,11 @@ export default function App() {
   const scaleRef = useRef(1)
   const [expShow, setExpShow] = useState(1)
   const [camRes, setCamRes] = useState({ w: 0, h: 0 })
+  const [sensorMode, setSensorMode] = useState(null)
+  const [shotRes, setShotRes] = useState(null)
   const [clock, setClock] = useState('')
   const [alertFlash, setAlertFlash] = useState(false)
-  const [cast, setCast] = useState({ on: false, code: '', viewers: 0, status: 'idle' })
+  const [cast, setCast] = useState({ on: false, code: '', viewers: 0, status: 'idle', error: '' })
   const [storage, setStorage] = useState(null)
   const [toast, setToast] = useState(null)
   const [dual, setDual] = useState(false)
@@ -145,7 +150,7 @@ export default function App() {
   cfg.current = {
     mode: M.idx, ev, zoom, edge, mirror, sens, sentry, alerts, vaultOn,
     denoise: sr ? 0.93 : (denoise ?? M.denoise), needMotion: sentry || !ai,
-    dual: dualOk, ai, mirror2: facing !== 'user', pipColor: color, sr, quality, agc, adaptive, dce, recording,
+    dual: dualOk, ai, mirror2: facing !== 'user', pipColor: color, sr, quality, agc, adaptive, bsp, dce, recording,
   }
 
   const say = useCallback(msg => { setToast(msg); clearTimeout(say.t); say.t = setTimeout(() => setToast(null), 2200) }, [])
@@ -188,12 +193,30 @@ export default function App() {
     setTorchOk(!!track?.getCapabilities?.()?.torch); setTorch(false)
     const ended = () => setAttempt(a => a + 1)
     track?.addEventListener('ended', ended)
-    // ask the track directly for the highest mode it supports
+    // Pick the sensor mode with the most pixels SURVIVING the portrait
+    // cover-crop. A 16:9 "4K" mode loses about half its width to that crop,
+    // so a 4:3 mode at the same long edge carries far more real detail.
     ;(async () => {
       try {
         const caps = track?.getCapabilities?.()
-        if (caps?.width?.max && caps.width.max > (track.getSettings()?.width || 0))
-          await track.applyConstraints({ width: { ideal: caps.width.max }, height: { ideal: caps.height?.max } })
+        if (!caps?.width?.max) return
+        const el = stageRef.current?.getBoundingClientRect()
+        const aspect = el && el.height ? el.width / el.height : 9 / 16
+        let best = null
+        for (const m of rankCameraModes(caps, aspect).slice(0, 3)) {
+          try {
+            await track.applyConstraints({ width: { ideal: m.width }, height: { ideal: m.height } })
+            const g = track.getSettings?.() || {}
+            if (!g.width || !g.height) continue
+            const got = usablePixels(g.width, g.height, aspect)
+            if (!best || got > best.usable) best = { usable: got, width: g.width, height: g.height }
+            if (got >= m.usable * 0.97) break        // got what we asked for
+          } catch { /* mode unsupported, try the next */ }
+        }
+        if (best) {
+          await track.applyConstraints({ width: { ideal: best.width }, height: { ideal: best.height } })
+          setSensorMode({ ...best })
+        }
       } catch {}
     })()
     rendererRef.current?.reset()
@@ -244,7 +267,11 @@ export default function App() {
     const cv = canvasRef.current
     if (!cv) return
     let r
-    try { r = createRenderer(cv) } catch { r = null }
+    try {
+      r = createRenderer(cv, {
+        onLost: () => { say('Display context reset — recovering'); setGlEpoch(n => n + 1) },
+      })
+    } catch { r = null }
     if (!r) { setGlFail(true); return }
     rendererRef.current = r
     motionFn.current = createMotion()
@@ -254,15 +281,9 @@ export default function App() {
     return () => { r.dispose(); if (rendererRef.current === r) rendererRef.current = null }
   }, [glEpoch])
 
-  // ── context-loss recovery ──
-  // A dropped GL context used to freeze the camera permanently. Rebuild it.
-  useEffect(() => {
-    const cv = canvasRef.current
-    if (!cv) return
-    const onLost = () => { say('Display context reset — recovering'); setGlEpoch(n => n + 1) }
-    cv.addEventListener('webglcontextlost', onLost)
-    return () => cv.removeEventListener('webglcontextlost', onLost)
-  }, [say])
+  // Context loss is reported BY the renderer (see createRenderer's onLost).
+  // A second listener here used to catch the loseContext() that dispose()
+  // fires, rebuild, dispose again, and loop forever.
 
   // ── sizing: re-runs freely, touches only the drawing buffer ──
   useEffect(() => {
@@ -290,8 +311,9 @@ export default function App() {
     srRef.current = { n: 0, shift: [0, 0] }; setSrFrames(0)
   }, [mode, facing, sr])
 
+
   // ── recording ──
-  const startRec = useCallback((auto = false) => {
+  const startRec = useCallback(async (auto = false) => {
     const c = canvasRef.current
     if (!c || recRef.current || !window.MediaRecorder) return
     const type = recorderType()
@@ -360,7 +382,7 @@ export default function App() {
           sharp = Math.min(1.6, 0.25 + st.n * 0.05)
           if ((st.n & 7) === 0 || a.lost) setSrFrames(Math.min(st.n, 40))
         }
-        const g = r.render(v, { mode: S.mode, gain: Math.pow(2, S.ev), denoise: S.denoise, zoom: S.zoom, edge: S.edge, mirror: S.mirror, time: t / 1000, shift, sharp, exposure: S.agc ? expRef.current : 1, dce: S.dce })
+        const g = r.render(v, { mode: S.mode, gain: Math.pow(2, S.ev), denoise: S.denoise, zoom: S.zoom, edge: S.edge, mirror: S.mirror, time: t / 1000, shift, sharp, exposure: S.agc ? expRef.current : 1, dce: S.dce, bsp: S.bsp })
         if (g) geomRef.current = g
         else if (v.readyState >= 2 && r.isLost?.()) {
           // silent context death — the event does not always fire
@@ -378,7 +400,7 @@ export default function App() {
           lastSample = t
           const m = motionFn.current(v, S.sens)
           if (S.agc && m.luma) {
-            expRef.current = autoExposure(m.luma, expRef.current)
+            expRef.current = autoExposure(m.luma, expRef.current, 0.12, undefined, { bsp: S.bsp > 0 })
             if (t - lastExp > 400) { lastExp = t; setExpShow(expRef.current) }
           }
           if (S.needMotion) {
@@ -407,6 +429,14 @@ export default function App() {
   useEffect(() => {
     if (!ai || aiState !== 'ready') { setDets([]); return }
     const small = document.createElement('canvas')
+    // willReadFrequently: model.detect() reads this canvas's pixels back every
+    // tick (coco-ssd's tf.browser.fromPixels does a getImageData-style read).
+    // Without this hint, Safari re-backs the canvas between GPU and software
+    // storage on every readback instead of keeping one software buffer —
+    // extra allocation/copy churn on every single detection tick, which is
+    // exactly the kind of thing that adds up to real memory pressure on iOS
+    // while the renderer is already holding its own large GPU buffers.
+    const smallCtx = small.getContext('2d', { willReadFrequently: true })
     let busy = false
     const id = setInterval(async () => {
       const v = videoRef.current
@@ -414,7 +444,7 @@ export default function App() {
       busy = true
       try {
         small.width = 320; small.height = Math.round(320 * v.videoHeight / v.videoWidth)
-        small.getContext('2d').drawImage(v, 0, 0, small.width, small.height)
+        smallCtx.drawImage(v, 0, 0, small.width, small.height)
         const preds = await model.current.detect(small, 8, 0.45)
         const d = preds.map(p => ({
           label: p.class, score: p.score,
@@ -434,13 +464,27 @@ export default function App() {
     const c = canvasRef.current
     if (!c) return
     setFlash(true); setTimeout(() => setFlash(false), 140)
-    rendererRef.current?.redraw()      // drawing buffer is not preserved
-    let url = c.toDataURL('image/jpeg', 0.92)
+    const r = rendererRef.current, v = videoRef.current
+    let url = null, shotW = c.width, shotH = c.height
+    // Render the still at the sensor's true crop resolution rather than
+    // reading back the screen-sized preview buffer.
+    if (r?.captureFull && v?.videoWidth) {
+      const size = captureSize(c.width, c.height, v.videoWidth, v.videoHeight, cfg.current.zoom)
+      const big = r.captureFull(v, {
+        mode: cfg.current.mode, gain: Math.pow(2, cfg.current.ev),
+        denoise: cfg.current.denoise, zoom: cfg.current.zoom, edge: cfg.current.edge,
+        mirror: cfg.current.mirror, time: performance.now() / 1000, sharp: 0,
+        exposure: cfg.current.agc ? expRef.current : 1, bsp: cfg.current.bsp,
+      }, size, { frames: cfg.current.denoise > 0.4 ? 6 : 3 })
+      if (big) { url = big.toDataURL('image/jpeg', 0.95); shotW = big.width; shotH = big.height }
+    }
+    if (!url) { r?.redraw(); url = c.toDataURL('image/jpeg', 0.95) }
+    setShotRes({ w: shotW, h: shotH })
     const now = new Date()
     const meta = { utc: now.toISOString().replace('T', ' ').slice(0, 19) + 'Z', mode: M.label, zoom, gps: gpsRef.current }
     if (stampOn) { try { url = await stamp(url, meta) } catch { /* keep unstamped */ } }
     const hash = await sha256(url)
-    const shot = { ts: now.getTime(), url, hash, mode: M.label, utc: meta.utc, gps: meta.gps }
+    const shot = { ts: now.getTime(), url, hash, mode: M.label, utc: meta.utc, gps: meta.gps, w: shotW, h: shotH }
     setShots(s => [shot, ...s])
     if (vaultOn) { await vault.put('shots', shot); setStorage(await vault.usage()) }
   }, [M.label, zoom, stampOn, vaultOn])
@@ -453,22 +497,39 @@ export default function App() {
     catch { say('Torch not supported on this camera') }
   }, [stream, torch, say])
 
+
+
   // ── cast ──
   const startCast = useCallback(async () => {
     const c = canvasRef.current
     if (!c?.captureStream) { say('Casting not supported in this browser'); return }
-    const code = Math.random().toString(36).slice(2, 6).toUpperCase()
+    // Always exactly 4 characters. Math.random().toString(36) can be short for
+    // the rare exactly-representable value (0.5 -> "0.i"), which would print a
+    // broken code nobody could join.
+    const AL = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'   // no 0/O/1/I to misread aloud
+    const code = Array.from({ length: 4 }, () => AL[(Math.random() * AL.length) | 0]).join('')
     setCast({ on: true, code, viewers: 0, status: 'connecting' })
+    // Grab the stream BEFORE joining: onPeerJoin can fire during the await,
+    // and referencing `out` from the handler before assignment would throw.
+    const out = c.captureStream(24)
+    let room = null                       // declared first: the handlers close over it
     try {
-      const { joinRoom } = await import('trystero/nostr')
-      const room = joinRoom({ appId: 'nvs15-cast' }, `nvs-${code}`)
-      const out = c.captureStream(24)
+      room = await joinCast(code, {
+        onPeerJoin: id => {
+          try { room?.addStream(out, id) } catch { /* peer vanished */ }
+          setCast(s => ({ ...s, viewers: s.viewers + 1, status: 'live' }))
+        },
+        onPeerLeave: () => setCast(s => ({ ...s, viewers: Math.max(0, s.viewers - 1) })),
+      })
       room.addStream(out)
-      room.onPeerJoin(id => { try { room.addStream(out, id) } catch { /* noop */ } ; setCast(s => ({ ...s, viewers: s.viewers + 1, status: 'live' })) })
-      room.onPeerLeave(() => setCast(s => ({ ...s, viewers: Math.max(0, s.viewers - 1) })))
       castRef.current = room
-      setCast(s => ({ ...s, status: 'waiting' }))
-    } catch { setCast({ on: false, code: '', viewers: 0, status: 'failed' }); say('Could not start cast') }
+      setCast(s => ({ ...s, status: 'waiting', via: room.transports.join('+') }))
+    } catch (e) {
+      // Keep the code on screen with the real reason rather than wiping the
+      // session, which made a relay failure look like a vanishing code.
+      setCast({ on: true, code, viewers: 0, status: 'failed', error: String(e?.message || e).slice(0, 160) })
+      say('Cast failed to connect')
+    }
   }, [say])
   const stopCast = useCallback(() => {
     try { castRef.current?.leave() } catch { /* noop */ }
@@ -620,6 +681,7 @@ export default function App() {
         {sr && <Pill c="#ffaaff">🔬 SR</Pill>}
         {dualOk && <Pill c="#c89bff">⧉ DUAL</Pill>}
         {cast.on && <Pill c="#5cd6ff">📡 {cast.viewers}</Pill>}
+        {bsp > 0 && <Pill c="#ffd27a">GLARE {Math.round(bsp * 100)}</Pill>}
         {ai && <Pill c={aiState === 'ready' ? '#7dff9a' : '#ffd23f'} blink={aiState === 'loading' || aiState === 'warming'}>{aiState === 'ready' ? 'AI ✓' : aiState === 'failed' ? 'AI ✗' : aiState === 'warming' ? 'AI WARM' : 'AI …'}</Pill>}
         <span style={{ fontSize: 13, color: 'rgba(233,241,236,.8)' }}>{clock}</span>
       </div>
@@ -689,6 +751,8 @@ export default function App() {
           <div style={{ display: 'flex', gap: 8 }}>
             <Tool icon="🔬" label="SUPER-RES" c="#ffaaff" on={sr} onClick={() => { setSr(x => !x); if (!sr) say('Super-res — hold the phone still') }} />
             <Tool icon="🌑" label="STEALTH" c="#9aa4b2" onClick={() => setStealth(true)} />
+            <Tool icon="◑" label="GLARE" c="#ffd27a" on={bsp > 0}
+                  onClick={() => { const v = bsp > 0 ? 0 : 0.7; setBsp(v); say(v ? 'Headlight suppression on' : 'Headlight suppression off') }} />
             <Tool icon="📡" label="CAST" c="#5cd6ff" on={cast.on} onClick={() => setSheet('cast')} />
             <Tool icon="?" label="HELP" c={color} onClick={() => setSheet('help')} />
           </div>
@@ -714,6 +778,13 @@ export default function App() {
           <Slider color={color} label="NOISE REDUCTION" value={denoise ?? M.denoise} min={0} max={0.95} step={0.05}
             onChange={setDenoise} fmt={v => denoise === null ? `AUTO ${Math.round(v * 100)}%` : `${Math.round(v * 100)}%`} />
           {denoise !== null && <Btn color={color} onClick={() => setDenoise(null)}>RESET NOISE TO AUTO</Btn>}
+          <Slider color={color} label="HEADLIGHT SUPPRESSION" value={bsp} min={0} max={1} step={0.05} onChange={setBsp}
+                  fmt={v => v === 0 ? 'OFF' : `${Math.round(v * 100)}%`} />
+          <div style={{ fontSize: 12.5, color: 'rgba(233,241,236,.62)', lineHeight: 1.5, padding: '0 4px 6px' }}>
+            Splits the frame into the glare field and the detail riding on it, then compresses the glare
+            and amplifies the detail — so oncoming headlights stop dominating and what is beside them stays readable.
+            Exposure metering also ignores blown pixels while this is on.
+          </div>
           <Slider color={color} label="ZOOM" value={zoom} min={1} max={8} step={0.1} onChange={setZoom} fmt={v => `${v.toFixed(1)}×`} />
           <Slider color={color} label="LOW-LIGHT ENHANCE" hint="Zero-DCE-style curve: lifts shadow detail without blowing out highlights"
             value={dce} min={0} max={0.5} step={0.01} onChange={setDce} fmt={v => v === 0 ? 'OFF' : `${Math.round(v * 200)}%`} />
@@ -748,8 +819,10 @@ export default function App() {
             ))}
           </div>
           <div style={{ fontSize: 12.5, color: 'rgba(233,241,236,.62)', lineHeight: 1.5, padding: '0 4px' }}>
-            Sensor {camRes.w ? `${camRes.w}×${camRes.h} (${resLabel(camRes.w, camRes.h)})` : '—'} · rendering {renderRes.w ? `${renderRes.w}×${renderRes.h}` : '—'}{adaptive && govScale < 0.995 ? ` (${Math.round(govScale * 100)}%)` : ''} at {fps} FPS · {rendererRef.current?.halfFloat ? 'high-precision' : 'standard'} GPU buffers.
-            ULTRA renders at full sensor resolution; choose SAVER on older phones or to save battery.
+            Sensor {camRes.w ? `${camRes.w}×${camRes.h} (${resLabel(camRes.w, camRes.h)})` : '—'}
+            {camRes.w ? ` · ${(usablePixels(camRes.w, camRes.h, renderRes.w / renderRes.h || 0.46) / 1e6).toFixed(1)}MP usable after crop` : ''}
+            {shotRes ? ` · last photo ${shotRes.w}×${shotRes.h}` : ''} · rendering {renderRes.w ? `${renderRes.w}×${renderRes.h}` : '—'}{adaptive && govScale < 0.995 ? ` (${Math.round(govScale * 100)}%)` : ''} at {fps} FPS · {rendererRef.current?.halfFloat ? 'high-precision' : 'standard'} GPU buffers.
+            Photos are rendered at the sensor's full crop resolution, not the on-screen buffer. Choose SAVER on older phones or to save battery.
           </div>
         </Sheet>
       )}
@@ -790,7 +863,10 @@ export default function App() {
                 <div style={{ fontSize: 13, color: 'rgba(233,241,236,.7)', letterSpacing: 2 }}>CAST CODE</div>
                 <div style={{ fontFamily: DISPLAY, fontSize: 46, fontWeight: 900, color: '#5cd6ff', letterSpacing: 10, margin: '6px 0' }}>{cast.code}</div>
                 <div style={{ fontSize: 13, color: '#5cd6ff' }}>
-                  {cast.status === 'connecting' ? 'Connecting…' : cast.viewers ? `${cast.viewers} watching` : 'Waiting for a viewer'}
+                  {cast.status === 'failed' ? 'Could not reach the relay — tap RETRY'
+                    : cast.status === 'connecting' ? 'Connecting…'
+                    : cast.viewers ? `${cast.viewers} watching` : 'Waiting for a viewer'}
+                  {cast.via && cast.status !== 'failed' ? ` · via ${cast.via}` : ''}
                 </div>
               </div>
               <div style={{ fontSize: 13.5, lineHeight: 1.6, color: 'rgba(233,241,236,.85)' }}>
@@ -799,7 +875,15 @@ export default function App() {
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                 <Btn color="#5cd6ff" onClick={() => { navigator.clipboard?.writeText(watchUrl); say('Link copied') }}>COPY LINK</Btn>
-                <Btn color="#5cd6ff" danger onClick={stopCast}>STOP</Btn>
+                {cast.status === 'failed' && cast.error && (
+                  <div style={{ fontSize: 12, opacity: .7, wordBreak: 'break-word', margin: '2px 0 8px' }}>{cast.error}</div>
+                )}
+                <div style={{ display: 'flex', gap: 10 }}>
+                  {cast.status === 'failed' && (
+                    <Btn color="#5cd6ff" onClick={() => { stopCast(); setTimeout(startCast, 60) }}>RETRY</Btn>
+                  )}
+                  <Btn color="#5cd6ff" danger onClick={stopCast}>STOP</Btn>
+                </div>
               </div>
             </>
           )}
@@ -815,6 +899,7 @@ export default function App() {
             ['Thermal modes', 'THERMAL, WHT-HOT, BLK-HOT, RAINBOW and ARCTIC map brightness to false color. Phone cameras see light, not heat — these are visualizations, not real thermal imaging.'],
             ['AI detection', 'Turn on AI to name objects (person, car, dog…) with confidence scores. The model downloads once, then works offline.'],
             ['Super-resolution', 'Turn on SUPER-RES and hold still. Each frame is aligned to the first on the GPU, then averaged and sharpened, so detail builds up and noise cancels out. The chip shows progress; moving too far restarts the stack.'],
+            ['Headlight suppression', 'GLARE splits the image into the slow-moving glare field and the fine detail on top of it, then compresses the glare and amplifies the detail. Oncoming headlights stop blowing out the frame and what sits beside them stays readable. Exposure metering ignores blown pixels while it is on. Tune the strength in SETTINGS.'],
             ['Stealth', 'STEALTH blacks out the screen so it emits no light, while the camera, sentry, recording and cast keep running. Double-tap anywhere to wake.'],
             ['Dual camera', 'DUAL shows front and rear together, with the second camera as an inset that is included in photos, videos and casts. Tap the inset to swap. Works where the browser allows two cameras at once (Chrome on many Android phones). Safari on iPhone stops the first camera when a second opens, so there DUAL will tell you and fall back to FLIP. Native apps like Snapchat use iOS multi-camera APIs that websites cannot reach.'],
             ['Sentry', 'Arm SENTRY and set the phone down. Motion or a person triggers an alert and a 15-second clip that extends while activity continues.'],

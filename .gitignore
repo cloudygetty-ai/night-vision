@@ -3,3 +3,4 @@ dist
 .DS_Store
 native/build
 native/*.xcodeproj
+dist/.e2e-sender.png
