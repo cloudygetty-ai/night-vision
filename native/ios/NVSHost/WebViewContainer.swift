@@ -39,6 +39,7 @@ struct WebViewContainer: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         let connectivity: PhoneConnectivity
+        let downloadSaver = PhotoDownloadSaver()   // WKDownload.delegate is weak: keep it here
         init(connectivity: PhoneConnectivity) { self.connectivity = connectivity }
 
         // JS -> native: { type: 'frame', jpeg, w, h, mode, modeLabel, color,
@@ -66,6 +67,10 @@ struct WebViewContainer: UIViewRepresentable {
             _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
+            if navigationAction.shouldPerformDownload {           // "save to phone" fallback
+                decisionHandler(.download)
+                return
+            }
             if let url = navigationAction.request.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                navigationAction.targetFrame?.isMainFrame ?? true {
                 UIApplication.shared.open(url)
@@ -73,6 +78,25 @@ struct WebViewContainer: UIViewRepresentable {
                 return
             }
             decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = downloadSaver
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = downloadSaver
+        }
+
+        // Health line for the CI simulator smoke test (.github/workflows/native.yml):
+        // a non-zero child count means the bundled React app actually mounted.
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            let probe = "JSON.stringify({ url: location.href, root: document.getElementById('root')?.childElementCount ?? -1, bridge: !!window.__nvsRemote })"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                webView.evaluateJavaScript(probe) { result, error in
+                    print("NVS_HEALTH", result ?? "nil", error?.localizedDescription ?? "")
+                }
+            }
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
