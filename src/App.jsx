@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { MODES, createRenderer, videoToScreen } from './gl.js'
 import { joinCast } from './cast.js'
-import { createMotion, createAligner, vault, stamp, sha256, beep, recorderType, shareBlob, download, dataUrlToBlob,
+import { createMotion, createAligner, vault, stamp, sha256, beep, recorderType, shareBlob, download, dataUrlToBlob, clipName, saveClips,
          fitCanvas, pickBitrate, resLabel, autoExposure, qualityGovernor, memoryScale, initDetector, warmup,
          rankCameraModes, captureSize, usablePixels } from './engine.js'
 import { Sheet, Btn, Section, Toggle, Slider, Tool, FONT, DISPLAY, PANEL } from './ui.jsx'
@@ -965,7 +965,6 @@ function Round({ children, onClick, label, active, c = '#e9f1ec', dim }) {
 function ClipCard({ clip, color, onDelete }) {
   const [url, setUrl] = useState(null)
   useEffect(() => { const u = URL.createObjectURL(clip.blob); setUrl(u); return () => URL.revokeObjectURL(u) }, [clip.blob])
-  const ext = clip.blob.type.includes('mp4') ? 'mp4' : 'webm'
   return (
     <div style={{ borderRadius: 14, overflow: 'hidden', border: '1.5px solid rgba(255,255,255,.12)', background: 'rgba(255,255,255,.04)' }}>
       {url && <video src={url} controls playsInline style={{ width: '100%', display: 'block', background: '#000' }} />}
@@ -974,7 +973,7 @@ function ClipCard({ clip, color, onDelete }) {
           <div style={{ fontWeight: 700, color: clip.auto ? '#ff3b5c' : color }}>{clip.auto ? '🛡 SENTRY' : '● MANUAL'} · {clip.mode}</div>
           <div style={{ color: 'rgba(233,241,236,.6)', fontSize: 12 }}>{new Date(clip.ts).toLocaleString()} · {clip.dur}s · {(clip.size / 1048576).toFixed(1)}MB</div>
         </div>
-        <Btn color={color} onClick={async () => { if (!(await shareBlob(clip.blob, `nvs-${clip.ts}.${ext}`, 'NVS clip'))) download(url, `nvs-${clip.ts}.${ext}`) }} style={{ padding: '8px 12px' }}>⤴</Btn>
+        <Btn color={color} onClick={async () => { if (!(await shareBlob(clip.blob, clipName(clip), 'NVS clip'))) download(url, clipName(clip)) }} style={{ padding: '8px 12px' }}>⤴</Btn>
         <Btn color={color} danger onClick={() => onDelete(clip)} style={{ padding: '8px 12px' }}>✕</Btn>
       </div>
     </div>
@@ -983,6 +982,13 @@ function ClipCard({ clip, color, onDelete }) {
 
 function Gallery({ color, shots, clips, onClose, onOpen, onDeleteShot, onDeleteClip }) {
   const [tab, setTab] = useState('photos')
+  const [saving, setSaving] = useState(null)
+  const saveAll = async () => {
+    if (saving === '…') return
+    setSaving('…')
+    const how = await saveClips(clips)
+    setSaving(how === 'downloaded' ? `${clips.length} DOWNLOADED` : null)
+  }
   return (
     <Sheet title="GALLERY" color={color} onClose={onClose}>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -1002,7 +1008,12 @@ function Gallery({ color, shots, clips, onClose, onOpen, onDeleteShot, onDeleteC
           </div>)}
       {tab === 'videos' && (clips.length === 0
         ? <Empty>No videos yet. Tap VIDEO or arm SENTRY.</Empty>
-        : clips.map(c => <ClipCard key={c.ts} clip={c} color={color} onDelete={onDeleteClip} />))}
+        : <>
+            <Btn color={color} onClick={saveAll}>
+              {saving || `⤓ SAVE ALL ${clips.length} TO PHONE`}
+            </Btn>
+            {clips.map(c => <ClipCard key={c.ts} clip={c} color={color} onDelete={onDeleteClip} />)}
+          </>)}
     </Sheet>
   )
 }

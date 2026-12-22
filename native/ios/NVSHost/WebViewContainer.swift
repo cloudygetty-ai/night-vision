@@ -39,6 +39,7 @@ struct WebViewContainer: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         let connectivity: PhoneConnectivity
+        let downloadSaver = PhotoDownloadSaver()   // WKDownload.delegate is weak: keep it here
         init(connectivity: PhoneConnectivity) { self.connectivity = connectivity }
 
         // JS -> native: { type: 'frame', jpeg, w, h, mode, modeLabel, color,
@@ -66,6 +67,10 @@ struct WebViewContainer: UIViewRepresentable {
             _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
+            if navigationAction.shouldPerformDownload {           // "save to phone" fallback
+                decisionHandler(.download)
+                return
+            }
             if let url = navigationAction.request.url, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
                navigationAction.targetFrame?.isMainFrame ?? true {
                 UIApplication.shared.open(url)
@@ -73,6 +78,14 @@ struct WebViewContainer: UIViewRepresentable {
                 return
             }
             decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = downloadSaver
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = downloadSaver
         }
 
         // Health line for the CI simulator smoke test (.github/workflows/native.yml):

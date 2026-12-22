@@ -27,6 +27,7 @@ targets:
         CFBundleDisplayName: NVS
         NSCameraUsageDescription: NVS needs the camera for night-vision capture.
         NSLocationWhenInUseUsageDescription: NVS stamps photos and clips with your location.
+        NSPhotoLibraryAddUsageDescription: NVS saves your night-vision videos and photos to Photos.
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]

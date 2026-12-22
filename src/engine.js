@@ -429,15 +429,32 @@ export function recorderType() {
 }
 
 // ── SHARE ─────────────────────────────────────────────────────────────────
-export async function shareBlob(blob, name, text) {
-  try {
-    const file = new File([blob], name, { type: blob.type })
-    if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], text }); return true }
-  } catch { /* cancelled */ }
-  return false
+// true = the share sheet handled it (including the user cancelling it), so the
+// caller must not fall back to a download; false = file sharing unsupported.
+export async function shareFiles(files, text) {
+  if (!files.length || !navigator.canShare?.({ files })) return false
+  try { await navigator.share({ files, text }); return true }
+  catch (e) { return e?.name === 'AbortError' }
 }
+export const shareBlob = (blob, name, text) => shareFiles([new File([blob], name, { type: blob.type })], text)
 export function download(url, name) {
   const a = document.createElement('a'); a.href = url; a.download = name; a.click()
+}
+export const clipName = c => `nvs-${c.ts}.${c.blob.type.includes('mp4') ? 'mp4' : 'webm'}`
+
+// Every clip to the phone in one tap: on iOS the share sheet offers
+// "Save N Videos" (to Photos); elsewhere each clip downloads in turn, spaced
+// out so the browser treats them as separate downloads.
+export async function saveClips(clips) {
+  const files = clips.map(c => new File([c.blob], clipName(c), { type: c.blob.type }))
+  if (await shareFiles(files, 'NVS clips')) return 'shared'
+  for (const c of clips) {
+    const url = URL.createObjectURL(c.blob)
+    download(url, clipName(c))
+    setTimeout(() => URL.revokeObjectURL(url), 60000)
+    await new Promise(r => setTimeout(r, 400))
+  }
+  return 'downloaded'
 }
 export const dataUrlToBlob = async u => (await fetch(u)).blob()
 
