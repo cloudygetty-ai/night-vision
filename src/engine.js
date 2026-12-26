@@ -3,6 +3,56 @@
 // ═════════════════════════════════════════════════════════════════════════
 
 
+// ── LENSES ────────────────────────────────────────────────────────────────
+// Digital zoom can only divide up detail the sensor already gave us. A phone
+// with several back cameras has real optical magnification sitting unused:
+// selecting the telephoto by deviceId gives a zoomed view at FULL sensor
+// resolution instead of a magnified crop.
+//
+// The label is all the web exposes — it does not say the telephoto's factor,
+// so we never silently remap the zoom slider onto it (the framing would jump
+// by an unknown amount). The lenses are offered as a choice instead.
+const LENS_PATTERNS = [
+  { kind: 'ultrawide', re: /ultra[\s-]?wide/i, order: 0, label: 'ULTRA' },
+  { kind: 'tele', re: /tele(photo)?/i, order: 2, label: 'TELE' },
+  { kind: 'wide', re: /(^|[^a-z])(wide|back|rear|main|standard)([^a-z]|$)/i, order: 1, label: 'WIDE' },
+]
+
+// Turn enumerateDevices output into the distinct back lenses we can select.
+export function classifyLenses(devices = [], facing = 'environment') {
+  const front = facing === 'user'
+  const out = []
+  for (const d of devices) {
+    if (d.kind !== 'videoinput') continue
+    const label = d.label || ''
+    const isFront = /front|face|selfie|user/i.test(label)
+    if (front !== isFront) continue
+    // a "dual"/"triple" device is a virtual camera the browser cannot steer;
+    // picking it gives no control over which lens is used
+    if (/dual|triple|virtual/i.test(label)) continue
+    const m = LENS_PATTERNS.find(p => p.re.test(label))
+    if (!m) continue
+    if (out.some(o => o.kind === m.kind)) continue
+    out.push({ deviceId: d.deviceId, kind: m.kind, order: m.order, label: m.label, raw: label })
+  }
+  out.sort((a, b) => a.order - b.order)
+  // one lens is not a choice
+  return out.length > 1 ? out : []
+}
+
+// A track's own zoom capability is true sensor zoom where it exists (mostly
+// Android). Returns what to request, or null when the camera has none.
+export function hardwareZoom(caps = {}, want = 1) {
+  const z = caps.zoom
+  if (!z || typeof z.max !== 'number' || z.max <= (z.min ?? 1)) return null
+  const min = z.min ?? 1
+  const step = z.step || 0
+  let v = Math.min(z.max, Math.max(min, want))
+  if (step > 0) v = min + Math.round((v - min) / step) * step
+  v = Math.min(z.max, Math.max(min, v))
+  return { value: v, remaining: Math.max(1, want / Math.max(v, 1e-6)) }
+}
+
 // ── SENSOR MODE SELECTION ─────────────────────────────────────────────────
 // The camera hands us landscape frames; the app cover-crops them to a portrait
 // screen, so most of a 16:9 frame's width is thrown away. What matters is not

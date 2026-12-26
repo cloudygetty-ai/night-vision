@@ -41,8 +41,12 @@ in vec2 vUv; in vec2 vFbo; out vec4 o;
 uniform sampler2D uCur, uPrev;
 uniform float uAlpha, uMirror;
 uniform vec2 uScale, uShift;
+uniform float uAccZoom;
 void main(){
-  vec2 uv = (vUv - .5) * uScale + .5 + uShift;
+  // Zoom is applied HERE, against the full-resolution video, not later
+  // against this buffer. Magnifying the buffer in the display pass threw away
+  // sensor detail that had already been captured.
+  vec2 uv = (vUv - .5) * uScale / uAccZoom + .5 + uShift;
   if (uMirror > .5) uv.x = 1. - uv.x;
   vec3 c = texture(uCur, uv).rgb;
   vec3 p = texture(uPrev, vFbo).rgb;        // FBO space — must NOT be flipped
@@ -97,7 +101,7 @@ precision highp float;
 in vec2 vUv; out vec4 o;
 uniform sampler2D uTex, uLut;
 uniform int uMode;
-uniform float uGain, uTime, uZoom, uEdge, uSharp, uExp, uDce;
+uniform float uGain, uTime, uEdge, uSharp, uExp, uDce;
 uniform float uBsp, uBspT, uBspD;
 uniform sampler2D uGlare;
 uniform vec2 uRes;
@@ -118,7 +122,7 @@ float H(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233))) * 43758.5453); }
 vec3 S(vec2 uv){ return texture(uTex, uv).rgb; }
 vec3 LUT(float v, float row){ return texture(uLut, vec2(clamp(v,0.,1.), (row+.5)/3.)).rgb; }
 void main(){
-  vec2 uv = (vUv - .5) / uZoom + .5;
+  vec2 uv = vUv;                 // zoom already applied when sampling the video
   vec2 px = 1. / uRes;
   vec3 c = S(uv);
   if (uSharp > 0.) {                                   // detail recovery on the clean stacked image
@@ -414,7 +418,6 @@ export function createRenderer(canvas, opts = {}) {
     gl.uniform1i(disp.u.uMode, o.mode)
     gl.uniform1f(disp.u.uGain, o.gain)
     gl.uniform1f(disp.u.uTime, o.time % 1000)
-    gl.uniform1f(disp.u.uZoom, o.zoom)
     gl.uniform1f(disp.u.uEdge, o.edge ? 0.85 : 0)
     gl.uniform1f(disp.u.uSharp, o.sharp || 0)
     gl.uniform1f(disp.u.uExp, o.exposure == null ? 1 : o.exposure)
@@ -452,6 +455,7 @@ export function createRenderer(canvas, opts = {}) {
     gl.uniform1f(acc.u.uMirror, o.mirror ? 1 : 0)
     gl.uniform2f(acc.u.uScale, sx, sy)
     gl.uniform2f(acc.u.uShift, o.shift ? o.shift[0] : 0, o.shift ? o.shift[1] : 0)
+    gl.uniform1f(acc.u.uAccZoom, Math.max(1, o.zoom || 1))
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     cur = 1 - cur; fresh = false
 
@@ -540,6 +544,7 @@ export function createRenderer(canvas, opts = {}) {
         gl.uniform1f(acc.u.uMirror, o.mirror ? 1 : 0)
         gl.uniform2f(acc.u.uScale, sx, sy)
         gl.uniform2f(acc.u.uShift, 0, 0)
+        gl.uniform1f(acc.u.uAccZoom, Math.max(1, o.zoom || 1))
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
         c = 1 - c
       }

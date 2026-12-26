@@ -3,7 +3,7 @@ import { MODES, createRenderer, videoToScreen } from './gl.js'
 import { joinCast } from './cast.js'
 import { createMotion, createAligner, vault, stamp, sha256, beep, recorderType, shareBlob, download, dataUrlToBlob, clipName,
          fitCanvas, pickBitrate, resLabel, autoExposure, qualityGovernor, memoryScale, initDetector, warmup,
-         rankCameraModes, captureSize, usablePixels } from './engine.js'
+         rankCameraModes, captureSize, usablePixels, classifyLenses, hardwareZoom } from './engine.js'
 import { Sheet, Btn, Section, Toggle, Slider, Tool, FONT, DISPLAY, PANEL } from './ui.jsx'
 import { initWatchBridge } from './watchBridge.js'
 import SaveAll from './SaveAll.jsx'
@@ -17,9 +17,10 @@ const PRESETS = [
 const QUALITY_ORDER = ['ULTRA', 'HIGH', 'BALANCED', 'SAVER']
 
 // ── camera ─────────────────────────────────────────────────────────────────
-function useCamera(facing, attempt) {
+function useCamera(facing, attempt, lensId) {
   const [stream, setStream] = useState(null)
   const [error, setError] = useState(null)
+  const [lenses, setLenses] = useState([])
   useEffect(() => {
     let live = true, s = null
     setError(null)
@@ -27,10 +28,19 @@ function useCamera(facing, attempt) {
       try {
         s = await navigator.mediaDevices.getUserMedia({
           audio: false,
-          video: { facingMode: { ideal: facing }, width: { ideal: 4032 }, height: { ideal: 3024 }, frameRate: { ideal: 30 } },
+          video: lensId
+            // An explicit lens is an exact request: falling back to the wide
+            // camera here would silently undo the optical zoom.
+            ? { deviceId: { exact: lensId }, width: { ideal: 4032 }, height: { ideal: 3024 }, frameRate: { ideal: 30 } }
+            : { facingMode: { ideal: facing }, width: { ideal: 4032 }, height: { ideal: 3024 }, frameRate: { ideal: 30 } },
         })
         if (!live) { s.getTracks().forEach(t => t.stop()); return }
         setStream(s)
+        // Labels are blank until permission is granted, so enumerate after.
+        try {
+          const devs = await navigator.mediaDevices.enumerateDevices()
+          if (live) setLenses(classifyLenses(devs, facing))
+        } catch { /* no device list; one lens it is */ }
       } catch (e) {
         if (live) setError(e?.name === 'NotAllowedError'
           ? 'Camera permission was denied. Allow camera access in your browser settings, then retry.'
@@ -38,8 +48,8 @@ function useCamera(facing, attempt) {
       }
     })()
     return () => { live = false; s?.getTracks().forEach(t => t.stop()); setStream(null) }
-  }, [facing, attempt])
-  return { stream, error }
+  }, [facing, attempt, lensId])
+  return { stream, error, lenses }
 }
 
 // ── lazy AI detector ───────────────────────────────────────────────────────
@@ -139,7 +149,10 @@ export default function App() {
   const M = MODES[mode]
   const color = M.color
   const mirror = facing === 'user'
-  const { stream, error } = useCamera(facing, attempt)
+  const [lensId, setLensId] = useState(null)
+  const { stream, error, lenses } = useCamera(facing, attempt, lensId)
+  const [hwZoom, setHwZoom] = useState(null)   // { value, remaining } or null
+  const hwCapsRef = useRef(null)
   const { model, state: aiState } = useDetector(ai)
 
   const videoRef = useRef(null), video2Ref = useRef(null), canvasRef = useRef(null), stageRef = useRef(null)
@@ -149,7 +162,8 @@ export default function App() {
   const lastTrigger = useRef(0), gpsRef = useRef(null), castRef = useRef(null)
   const cfg = useRef({})
   cfg.current = {
-    mode: M.idx, ev, zoom, edge, mirror, sens, sentry, alerts, vaultOn,
+    mode: M.idx, ev, zoom: hwZoom ? hwZoom.remaining : zoom, uiZoom: zoom,
+    edge, mirror, sens, sentry, alerts, vaultOn,
     denoise: sr ? 0.93 : (denoise ?? M.denoise), needMotion: sentry || !ai,
     dual: dualOk, ai, mirror2: facing !== 'user', pipColor: color, sr, quality, agc, adaptive, bsp, dce, recording,
   }
@@ -194,6 +208,17 @@ export default function App() {
     setTorchOk(!!track?.getCapabilities?.()?.torch); setTorch(false)
     const ended = () => setAttempt(a => a + 1)
     track?.addEventListener('ended', ended)
+    // True sensor zoom where the camera has it (mostly Android); anything it
+    // cannot reach is left to the sensor-space digital zoom.
+    ;(async () => {
+      try {
+        hwCapsRef.current = track?.getCapabilities?.() || {}
+        const hz = hardwareZoom(hwCapsRef.current, cfg.current.zoom)
+        setHwZoom(hz)
+        if (hz && hz.value > 1) await track.applyConstraints({ advanced: [{ zoom: hz.value }] })
+      } catch { hwCapsRef.current = null; setHwZoom(null) }
+    })()
+
     // Pick the sensor mode with the most pixels SURVIVING the portrait
     // cover-crop. A 16:9 "4K" mode loses about half its width to that crop,
     // so a 4:3 mode at the same long edge carries far more real detail.
@@ -308,9 +333,29 @@ export default function App() {
   }, [quality, sr, camRes.w, camRes.h, glReady, govScale, ai, dualOk])
 
   useEffect(() => {
+    // Zoom now changes WHICH pixels the accumulation buffer holds, so the
+    // stacked history no longer lines up and has to be dropped.
     rendererRef.current?.reset(); alignRef.current?.reset()
     srRef.current = { n: 0, shift: [0, 0] }; setSrFrames(0)
-  }, [mode, facing, sr])
+  }, [mode, facing, sr, zoom, lensId])
+
+  // Push zoom to the sensor as the slider moves; digital zoom then only has
+  // to cover whatever the sensor could not reach.
+  useEffect(() => {
+    const track = stream?.getVideoTracks?.()[0]
+    if (!track || !hwCapsRef.current) return
+    const hz = hardwareZoom(hwCapsRef.current, zoom)
+    if (!hz) return
+    let dead = false
+    ;(async () => {
+      try { await track.applyConstraints({ advanced: [{ zoom: hz.value }] }); if (!dead) setHwZoom(hz) }
+      catch { /* camera refused this step; digital zoom covers it */ }
+    })()
+    return () => { dead = true }
+  }, [zoom, stream])
+
+  // Flipping cameras invalidates a back-lens id.
+  useEffect(() => { setLensId(null) }, [facing])
 
 
   // ── recording ──
@@ -692,7 +737,7 @@ export default function App() {
         display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <Chip>EV {ev > 0 ? '+' : ''}{ev.toFixed(1)}</Chip>
         {agc && <Chip>AGC {expShow.toFixed(1)}×</Chip>}
-        {zoom > 1.01 && <Chip>{zoom.toFixed(1)}×</Chip>}
+        {zoom > 1.01 && <Chip>{zoom.toFixed(1)}×{hwZoom && hwZoom.value > 1.01 ? ' OPT' : ''}</Chip>}
         <Chip>{fps} FPS</Chip>
         {gps && <Chip>📍 ±{Math.round(gps.acc)}m</Chip>}
         {sr && <Chip>🔬 {srFrames < 32 ? `SUPER-RES ${Math.round(srFrames / 32 * 100)}% · HOLD STILL` : 'SUPER-RES READY'}</Chip>}
@@ -710,6 +755,19 @@ export default function App() {
         background: 'linear-gradient(to top, rgba(0,0,0,.97) 70%, rgba(0,0,0,.6) 88%, transparent)' }}>
 
         {/* mode wheel */}
+        {lenses.length > 1 && (
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'center', padding: '0 0 10px' }}>
+            {lenses.map(l => {
+              const on = lensId ? lensId === l.deviceId : l.kind === 'wide'
+              return (
+                <button key={l.deviceId} onClick={() => { setLensId(l.deviceId); setZoom(1); say(`${l.label} lens`) }}
+                  style={{ fontFamily: FONT, fontSize: 11, letterSpacing: 1.5, padding: '7px 14px', borderRadius: 999,
+                    border: `1.5px solid ${on ? color : 'rgba(255,255,255,.18)'}`, color: on ? color : 'rgba(233,241,236,.7)',
+                    background: on ? `${color}1c` : 'rgba(0,0,0,.42)' }}>{l.label}</button>
+              )
+            })}
+          </div>
+        )}
         <div style={{ display: 'flex', gap: 4, overflowX: 'auto', padding: '14px 12px 6px', scrollbarWidth: 'none' }}>
           {MODES.map((m, i) => (
             <button key={m.id} onClick={() => { setMode(i); setPreset(null) }} style={{
