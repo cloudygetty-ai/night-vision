@@ -39,9 +39,11 @@ const ACC_FS = `#version 300 es
 precision highp float;
 in vec2 vUv; in vec2 vFbo; out vec4 o;
 uniform sampler2D uCur, uPrev;
-uniform float uAlpha, uMirror;
+uniform float uAlpha, uAlphaStatic, uMirror, uNoise;
+uniform vec2 uAccRes;
 uniform vec2 uScale, uShift;
 uniform float uAccZoom;
+float Lq(vec3 c){ return dot(c, vec3(.299,.587,.114)); }
 void main(){
   // Zoom is applied HERE, against the full-resolution video, not later
   // against this buffer. Magnifying the buffer in the display pass threw away
@@ -50,9 +52,27 @@ void main(){
   if (uMirror > .5) uv.x = 1. - uv.x;
   vec3 c = texture(uCur, uv).rgb;
   vec3 p = texture(uPrev, vFbo).rgb;        // FBO space — must NOT be flipped
-  o = vec4(mix(p, c, uAlpha), 1.);
-}`
 
+  // One blend rate for the whole frame has to stay fast enough not to smear
+  // anything that moves, which leaves most of the picture — which is still —
+  // barely averaged at all. Decide per pixel instead: a small neighbourhood
+  // difference, so sensor noise averages out and only real movement shows.
+  float a = uAlpha;
+  if (uAlphaStatic < uAlpha) {
+    vec2 st = 1. / uAccRes;
+    vec2 sv = st * uScale / uAccZoom;
+    if (uMirror > .5) sv.x = -sv.x;
+    float d = abs(Lq(c) - Lq(p));
+    d += abs(Lq(texture(uCur, uv + vec2(sv.x, 0.)).rgb) - Lq(texture(uPrev, vFbo + vec2(st.x, 0.)).rgb));
+    d += abs(Lq(texture(uCur, uv - vec2(sv.x, 0.)).rgb) - Lq(texture(uPrev, vFbo - vec2(st.x, 0.)).rgb));
+    d += abs(Lq(texture(uCur, uv + vec2(0., sv.y)).rgb) - Lq(texture(uPrev, vFbo + vec2(0., st.y)).rgb));
+    d += abs(Lq(texture(uCur, uv - vec2(0., sv.y)).rgb) - Lq(texture(uPrev, vFbo - vec2(0., st.y)).rgb));
+    d *= .2;
+    float m = smoothstep(uNoise * .9, uNoise * 3.3, d);
+    a = mix(uAlphaStatic, uAlpha, m);
+  }
+  o = vec4(mix(p, c, a), 1.);
+}`
 
 // ── BRIGHT SOURCE PROTECTION ───────────────────────────────────────────────
 // A headlight does three things: it blooms, it throws veiling glare across the
@@ -101,7 +121,7 @@ precision highp float;
 in vec2 vUv; out vec4 o;
 uniform sampler2D uTex, uLut;
 uniform int uMode;
-uniform float uGain, uTime, uEdge, uSharp, uExp, uDce;
+uniform float uGain, uTime, uEdge, uSharp, uExp, uDce, uGrain;
 uniform float uBsp, uBspT, uBspD;
 uniform sampler2D uGlare;
 uniform vec2 uRes;
@@ -173,7 +193,9 @@ void main(){
     float bloom = max(TM(bl * g) - .72, 0.) * .55;
     v = min(v + bloom, 1.);                            // phosphor bloom
     col = vec3(.12, 1., .34) * v;
-    col += (H(vUv*uRes + uTime) - .5) * (.11*(1.-v) + .02);  // signal-adaptive grain
+    // Synthetic phosphor grain. Measured at full strength this is louder than
+    // the sensor noise left after denoising, so it is no longer forced on.
+    col += (H(vUv*uRes + uTime) - .5) * (.11*(1.-v) + .02) * uGrain;
     col *= 1. - .09 * mod(floor(gl_FragCoord.y), 2.); // scanlines
   } else if (uMode == 2) { col = LUT(TM(l*g), 0.);    // THERMAL (iron)
   } else if (uMode == 3) { float v = clamp((TM(l*g)-.5)*1.55+.5, 0., 1.); col = vec3(v);
@@ -422,6 +444,7 @@ export function createRenderer(canvas, opts = {}) {
     gl.uniform1f(disp.u.uSharp, o.sharp || 0)
     gl.uniform1f(disp.u.uExp, o.exposure == null ? 1 : o.exposure)
     gl.uniform1f(disp.u.uDce, o.dce || 0)
+    gl.uniform1f(disp.u.uGrain, o.grain == null ? 0.3 : o.grain)
     gl.uniform1f(disp.u.uBsp, o.bsp || 0)
     gl.uniform1f(disp.u.uBspT, o.bspT == null ? 0.28 : o.bspT)   // base compression
     gl.uniform1f(disp.u.uBspD, o.bspD == null ? 3.0 : o.bspD)    // detail boost
@@ -451,7 +474,15 @@ export function createRenderer(canvas, opts = {}) {
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, video)
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, src.tex)
     gl.uniform1i(acc.u.uCur, 0); gl.uniform1i(acc.u.uPrev, 1)
-    gl.uniform1f(acc.u.uAlpha, fresh ? 1 : Math.max(0.04, 1 - o.denoise))
+    const aMove = fresh ? 1 : Math.max(0.04, 1 - o.denoise)
+    // Average far harder where nothing is moving. RAW keeps its single frame.
+    const aStat = (fresh || !o.denoise) ? aMove : Math.max(0.03, aMove * 0.18)
+    gl.uniform1f(acc.u.uAlpha, aMove)
+    gl.uniform1f(acc.u.uAlphaStatic, aStat)
+    // Sensor noise grows with the gain being applied, so the threshold that
+    // separates noise from motion has to grow with it too.
+    gl.uniform1f(acc.u.uNoise, Math.min(0.2, 0.012 * Math.max(1, (o.gain || 1) * (o.exposure || 1))))
+    gl.uniform2f(acc.u.uAccRes, W, H)
     gl.uniform1f(acc.u.uMirror, o.mirror ? 1 : 0)
     gl.uniform2f(acc.u.uScale, sx, sy)
     gl.uniform2f(acc.u.uShift, o.shift ? o.shift[0] : 0, o.shift ? o.shift[1] : 0)
@@ -541,6 +572,9 @@ export function createRenderer(canvas, opts = {}) {
         gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, src.tex)
         gl.uniform1i(acc.u.uCur, 0); gl.uniform1i(acc.u.uPrev, 1)
         gl.uniform1f(acc.u.uAlpha, i === 0 ? 1 : 1 / (i + 1))
+        gl.uniform1f(acc.u.uAlphaStatic, i === 0 ? 1 : 1 / (i + 1))
+        gl.uniform1f(acc.u.uNoise, 1)
+        gl.uniform2f(acc.u.uAccRes, w, h)
         gl.uniform1f(acc.u.uMirror, o.mirror ? 1 : 0)
         gl.uniform2f(acc.u.uScale, sx, sy)
         gl.uniform2f(acc.u.uShift, 0, 0)
