@@ -103,6 +103,7 @@ export default function App() {
   const [vaultOn, setVaultOn] = useState(true)
   const [quality, setQuality] = useState('ULTRA')
   const [agc, setAgc] = useState(true)
+  const [grain, setGrain] = useState(0.3)   // synthetic NVG texture
   const [bsp, setBsp] = useState(0)        // bright source protection, 0..1
   const [adaptive, setAdaptive] = useState(true)
   const [govScale, setGovScale] = useState(1)
@@ -165,7 +166,7 @@ export default function App() {
     mode: M.idx, ev, zoom: hwZoom ? hwZoom.remaining : zoom, uiZoom: zoom,
     edge, mirror, sens, sentry, alerts, vaultOn,
     denoise: sr ? 0.93 : (denoise ?? M.denoise), needMotion: sentry || !ai,
-    dual: dualOk, ai, mirror2: facing !== 'user', pipColor: color, sr, quality, agc, adaptive, bsp, dce, recording,
+    dual: dualOk, ai, mirror2: facing !== 'user', pipColor: color, sr, quality, agc, adaptive, bsp, grain, dce, recording,
   }
 
   const say = useCallback(msg => { setToast(msg); clearTimeout(say.t); say.t = setTimeout(() => setToast(null), 2200) }, [])
@@ -428,7 +429,7 @@ export default function App() {
           sharp = Math.min(1.6, 0.25 + st.n * 0.05)
           if ((st.n & 7) === 0 || a.lost) setSrFrames(Math.min(st.n, 40))
         }
-        const g = r.render(v, { mode: S.mode, gain: Math.pow(2, S.ev), denoise: S.denoise, zoom: S.zoom, edge: S.edge, mirror: S.mirror, time: t / 1000, shift, sharp, exposure: S.agc ? expRef.current : 1, dce: S.dce, bsp: S.bsp })
+        const g = r.render(v, { mode: S.mode, gain: Math.pow(2, S.ev), denoise: S.denoise, zoom: S.zoom, edge: S.edge, mirror: S.mirror, time: t / 1000, shift, sharp, exposure: S.agc ? expRef.current : 1, dce: S.dce, bsp: S.bsp, grain: S.grain })
         if (g) geomRef.current = g
         else if (v.readyState >= 2 && r.isLost?.()) {
           // silent context death — the event does not always fire
@@ -520,7 +521,7 @@ export default function App() {
         mode: cfg.current.mode, gain: Math.pow(2, cfg.current.ev),
         denoise: cfg.current.denoise, zoom: cfg.current.zoom, edge: cfg.current.edge,
         mirror: cfg.current.mirror, time: performance.now() / 1000, sharp: 0,
-        exposure: cfg.current.agc ? expRef.current : 1, bsp: cfg.current.bsp,
+        exposure: cfg.current.agc ? expRef.current : 1, bsp: cfg.current.bsp, grain: cfg.current.grain,
       }, size, { frames: cfg.current.denoise > 0.4 ? 6 : 3 })
       if (big) { url = big.toDataURL('image/jpeg', 0.95); shotW = big.width; shotH = big.height }
     }
@@ -837,6 +838,12 @@ export default function App() {
           <Slider color={color} label="NOISE REDUCTION" value={denoise ?? M.denoise} min={0} max={0.95} step={0.05}
             onChange={setDenoise} fmt={v => denoise === null ? `AUTO ${Math.round(v * 100)}%` : `${Math.round(v * 100)}%`} />
           {denoise !== null && <Btn color={color} onClick={() => setDenoise(null)}>RESET NOISE TO AUTO</Btn>}
+          <Slider color={color} label="NVG GRAIN" value={grain} min={0} max={1} step={0.05} onChange={setGrain}
+                  fmt={v => v === 0 ? 'OFF' : `${Math.round(v * 100)}%`} />
+          <div style={{ fontSize: 12.5, color: 'rgba(233,241,236,.62)', lineHeight: 1.5, padding: '0 4px 6px' }}>
+            Phosphor texture added for the look of a real tube. At full strength it is louder than the
+            sensor noise left after denoising, so turn it down if the picture looks grainy.
+          </div>
           <Slider color={color} label="HEADLIGHT SUPPRESSION" value={bsp} min={0} max={1} step={0.05} onChange={setBsp}
                   fmt={v => v === 0 ? 'OFF' : `${Math.round(v * 100)}%`} />
           <div style={{ fontSize: 12.5, color: 'rgba(233,241,236,.62)', lineHeight: 1.5, padding: '0 4px 6px' }}>

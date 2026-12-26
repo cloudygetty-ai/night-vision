@@ -170,7 +170,8 @@ group('Shader and pipeline wiring')
 
 group('App wiring')
 {
-  ok('strength is passed to the live render', /bsp: S\.bsp \}/.test(app))
+  // match the property, not its position in the object literal
+  ok('strength is passed to the live render', /[{,]\s*bsp: S\.bsp\s*[,}]/.test(app))
   ok('and to the full-resolution still', /bsp: cfg\.current\.bsp/.test(app))
   ok('metering is told when protection is on', /\{ bsp: S\.bsp > 0 \}/.test(app))
   ok('one-tap toggle on the tool strip', /label="GLARE"/.test(app))
