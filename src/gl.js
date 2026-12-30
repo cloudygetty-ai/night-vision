@@ -42,6 +42,7 @@ uniform sampler2D uCur, uPrev;
 uniform float uAlpha, uAlphaStatic, uMirror, uNoise;
 uniform vec2 uAccRes;
 uniform vec2 uScale, uShift;
+uniform vec2 uPrevOff; uniform float uPrevZ;   // reproject history when the view pans/zooms
 uniform float uAccZoom;
 float Lq(vec3 c){ return dot(c, vec3(.299,.587,.114)); }
 void main(){
@@ -51,7 +52,13 @@ void main(){
   vec2 uv = (vUv - .5) * uScale / uAccZoom + .5 + uShift;
   if (uMirror > .5) uv.x = 1. - uv.x;
   vec3 c = texture(uCur, uv).rgb;
-  vec3 p = texture(uPrev, vFbo).rgb;        // FBO space — must NOT be flipped
+  // History lives in screen space. When the view pans or zooms (TRACK
+  // following a target), the same scene point moved on screen; look it up
+  // where it was, instead of blending in whatever now sits there (ghosting).
+  // Derived from vFbo (FBO space, un-flipped); uPrevOff is in screen space,
+  // whose y runs the other way, hence the sign flip on y.
+  vec2 fb = (vFbo - .5) * uPrevZ + .5 + vec2(uPrevOff.x, -uPrevOff.y);
+  vec3 p = texture(uPrev, fb).rgb;
 
   // One blend rate for the whole frame has to stay fast enough not to smear
   // anything that moves, which leaves most of the picture — which is still —
@@ -63,14 +70,22 @@ void main(){
     vec2 sv = st * uScale / uAccZoom;
     if (uMirror > .5) sv.x = -sv.x;
     float d = abs(Lq(c) - Lq(p));
-    d += abs(Lq(texture(uCur, uv + vec2(sv.x, 0.)).rgb) - Lq(texture(uPrev, vFbo + vec2(st.x, 0.)).rgb));
-    d += abs(Lq(texture(uCur, uv - vec2(sv.x, 0.)).rgb) - Lq(texture(uPrev, vFbo - vec2(st.x, 0.)).rgb));
-    d += abs(Lq(texture(uCur, uv + vec2(0., sv.y)).rgb) - Lq(texture(uPrev, vFbo + vec2(0., st.y)).rgb));
-    d += abs(Lq(texture(uCur, uv - vec2(0., sv.y)).rgb) - Lq(texture(uPrev, vFbo - vec2(0., st.y)).rgb));
+    d += abs(Lq(texture(uCur, uv + vec2(sv.x, 0.)).rgb) - Lq(texture(uPrev, fb + vec2(st.x, 0.)).rgb));
+    d += abs(Lq(texture(uCur, uv - vec2(sv.x, 0.)).rgb) - Lq(texture(uPrev, fb - vec2(st.x, 0.)).rgb));
+    d += abs(Lq(texture(uCur, uv + vec2(0., sv.y)).rgb) - Lq(texture(uPrev, fb + vec2(0., st.y)).rgb));
+    d += abs(Lq(texture(uCur, uv - vec2(0., sv.y)).rgb) - Lq(texture(uPrev, fb - vec2(0., st.y)).rgb));
     d *= .2;
-    float m = smoothstep(uNoise * .9, uNoise * 3.3, d);
+    // d is measured on the RAW video, before any gain is applied, so the noise
+    // it is compared with must be raw-domain too: a read-noise floor plus shot
+    // noise, which grows with the square root of the signal. (Scaling this by
+    // the applied gain, as 15.15 did, put the threshold above real motion in
+    // the dark: everything counted as still and smeared for seconds.)
+    float thr = uNoise + .03 * sqrt(max(Lq(p), 0.));
+    float m = smoothstep(thr, thr * 2., d);
     a = mix(uAlphaStatic, uAlpha, m);
   }
+  // newly revealed edge after a pan: no history there, take the frame whole
+  if (any(lessThan(fb, vec2(0.))) || any(greaterThan(fb, vec2(1.)))) a = 1.;
   o = vec4(mix(p, c, a), 1.);
 }`
 
@@ -354,7 +369,7 @@ export function createRenderer(canvas, opts = {}) {
   const lut = mkTex()
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 3, 0, gl.RGBA, gl.UNSIGNED_BYTE, buildLut())
 
-  let W = 0, H = 0, ping = [], cur = 0, fresh = true
+  let W = 0, H = 0, ping = [], cur = 0, fresh = true, lastView = null
   let gw = 0, gh = 0, gbuf = []
 
   function resize(w, h) {
@@ -476,17 +491,24 @@ export function createRenderer(canvas, opts = {}) {
     gl.uniform1i(acc.u.uCur, 0); gl.uniform1i(acc.u.uPrev, 1)
     const aMove = fresh ? 1 : Math.max(0.04, 1 - o.denoise)
     // Average far harder where nothing is moving. RAW keeps its single frame.
-    const aStat = (fresh || !o.denoise) ? aMove : Math.max(0.03, aMove * 0.18)
+    // Kept to ~2.5× the moving rate: phone video runs as low as 7 fps, where
+    // a deeper still-area average lags visibly whenever motion is misjudged.
+    const aStat = (fresh || !o.denoise) ? aMove : Math.max(0.08, aMove * 0.4)
     gl.uniform1f(acc.u.uAlpha, aMove)
     gl.uniform1f(acc.u.uAlphaStatic, aStat)
-    // Sensor noise grows with the gain being applied, so the threshold that
-    // separates noise from motion has to grow with it too.
-    gl.uniform1f(acc.u.uNoise, Math.min(0.2, 0.012 * Math.max(1, (o.gain || 1) * (o.exposure || 1))))
+    // Raw-domain read-noise floor; the shader adds the signal-dependent part.
+    // Independent of gain/exposure: both are applied after this pass.
+    gl.uniform1f(acc.u.uNoise, 0.004)
     gl.uniform2f(acc.u.uAccRes, W, H)
     gl.uniform1f(acc.u.uMirror, o.mirror ? 1 : 0)
     gl.uniform2f(acc.u.uScale, sx, sy)
-    gl.uniform2f(acc.u.uShift, o.shift ? o.shift[0] : 0, o.shift ? o.shift[1] : 0)
-    gl.uniform1f(acc.u.uAccZoom, Math.max(1, o.zoom || 1))
+    const pan = o.pan || [0, 0], z = Math.max(1, o.zoom || 1)
+    gl.uniform2f(acc.u.uShift, (o.shift ? o.shift[0] : 0) + pan[0], (o.shift ? o.shift[1] : 0) + pan[1])
+    gl.uniform1f(acc.u.uAccZoom, z)
+    const rp = reproject(fresh ? null : lastView, { pan, z }, sx, sy)
+    gl.uniform1f(acc.u.uPrevZ, rp.ratio)
+    gl.uniform2f(acc.u.uPrevOff, rp.off[0], rp.off[1])
+    lastView = { pan: [pan[0], pan[1]], z }
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
     cur = 1 - cur; fresh = false
 
@@ -577,8 +599,9 @@ export function createRenderer(canvas, opts = {}) {
         gl.uniform2f(acc.u.uAccRes, w, h)
         gl.uniform1f(acc.u.uMirror, o.mirror ? 1 : 0)
         gl.uniform2f(acc.u.uScale, sx, sy)
-        gl.uniform2f(acc.u.uShift, 0, 0)
+        gl.uniform2f(acc.u.uShift, o.pan ? o.pan[0] : 0, o.pan ? o.pan[1] : 0)
         gl.uniform1f(acc.u.uAccZoom, Math.max(1, o.zoom || 1))
+        gl.uniform1f(acc.u.uPrevZ, 1); gl.uniform2f(acc.u.uPrevOff, 0, 0)
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
         c = 1 - c
       }
@@ -621,9 +644,20 @@ export function createRenderer(canvas, opts = {}) {
 }
 
 // Map a point in normalized raw-video space (0..1) to normalized screen space.
-export function videoToScreen(x, y, { sx, sy, zoom, mirror }) {
-  let u = (x - 0.5) / sx + 0.5
-  const v = (y - 0.5) / sy + 0.5
-  if (mirror) u = 1 - u
-  return [(u - 0.5) * zoom + 0.5, (v - 0.5) * zoom + 0.5]
+// Inverse of the accumulation pass's lookup:
+//   pre = (screen - .5) * s / zoom + .5 + pan;  video.x = mirror ? 1 - pre.x : pre.x
+export function videoToScreen(x, y, { sx, sy, zoom, mirror, pan = [0, 0] }) {
+  const ux = mirror ? 1 - x : x
+  return [(ux - pan[0] - 0.5) / sx * zoom + 0.5, (y - pan[1] - 0.5) / sy * zoom + 0.5]
+}
+
+// Where the previous frame's history sits relative to this frame, in screen
+// space: prev = (screen - .5) * ratio + .5 + off. Derived from the lookup
+// above with the same scene point x on both frames.
+export function reproject(prev, next, sx, sy) {
+  if (!prev) return { ratio: 1, off: [0, 0] }
+  return {
+    ratio: prev.z / next.z,
+    off: [(next.pan[0] - prev.pan[0]) * prev.z / sx, (next.pan[1] - prev.pan[1]) * prev.z / sy],
+  }
 }

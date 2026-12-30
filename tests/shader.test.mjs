@@ -22,7 +22,10 @@ group('Coordinate spaces in ACC_FS')
 
   const prev = acc.match(/texture\(\s*uPrev\s*,\s*([A-Za-z_][A-Za-z0-9_]*)/)?.[1]
   const cur = acc.match(/texture\(\s*uCur\s*,\s*([A-Za-z_][A-Za-z0-9_]*)/)?.[1]
-  ok('uPrev (the FBO) is sampled in un-flipped FBO space', prev === 'vFbo', `sampled with "${prev}"`)
+  // 'fb' is vFbo reprojected for a TRACK pan/zoom; at rest it equals vFbo
+  ok('uPrev (the FBO) is sampled in un-flipped FBO space',
+     prev === 'vFbo' || (prev === 'fb' && /vec2 fb = \(vFbo - \.5\) \* uPrevZ \+ \.5 \+ vec2\(uPrevOff\.x, -uPrevOff\.y\);/.test(acc)),
+     `sampled with "${prev}"`)
   ok('uCur (the video) is sampled with the flipped-derived uv', cur === 'uv', `sampled with "${cur}"`)
   ok('uPrev is NOT sampled with vUv (this is the mirror bug)', prev !== 'vUv')
 }

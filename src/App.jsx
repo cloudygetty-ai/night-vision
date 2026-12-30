@@ -6,6 +6,7 @@ import { createMotion, createAligner, vault, stamp, sha256, beep, recorderType, 
          rankCameraModes, captureSize, usablePixels, classifyLenses, hardwareZoom } from './engine.js'
 import { Sheet, Btn, Section, Toggle, Slider, Tool, FONT, DISPLAY, PANEL } from './ui.jsx'
 import { initWatchBridge } from './watchBridge.js'
+import { createTracker, followCamera } from './tracker.js'
 import SaveAll from './SaveAll.jsx'
 
 const PRESETS = [
@@ -97,6 +98,8 @@ export default function App() {
   const [grid, setGrid] = useState(false)
   const [ai, setAi] = useState(false)
   const [sentry, setSentry] = useState(false)
+  const [track, setTrack] = useState(false)           // lock onto a mover and follow it
+  const [trk, setTrk] = useState({ state: 'search', box: null })
   const [sens, setSens] = useState(0.6)
   const [alerts, setAlerts] = useState(true)
   const [stampOn, setStampOn] = useState(true)
@@ -161,11 +164,13 @@ export default function App() {
   const rendererRef = useRef(null), geomRef = useRef({ sx: 1, sy: 1 })
   const motionFn = useRef(null), recRef = useRef(null), stopAtRef = useRef(0)
   const lastTrigger = useRef(0), gpsRef = useRef(null), castRef = useRef(null)
+  const trackerRef = useRef(createTracker()), trkRef = useRef({ state: 'search', box: null })
+  const camRef = useRef({ px: 0, py: 0, z: 1 })
   const cfg = useRef({})
   cfg.current = {
     mode: M.idx, ev, zoom: hwZoom ? hwZoom.remaining : zoom, uiZoom: zoom,
     edge, mirror, sens, sentry, alerts, vaultOn,
-    denoise: sr ? 0.93 : (denoise ?? M.denoise), needMotion: sentry || !ai,
+    denoise: sr ? 0.93 : (denoise ?? M.denoise), needMotion: sentry || !ai || track, track,
     dual: dualOk, ai, mirror2: facing !== 'user', pipColor: color, sr, quality, agc, adaptive, bsp, grain, dce, recording,
   }
 
@@ -416,7 +421,7 @@ export default function App() {
 
   // ── the render loop ──
   useEffect(() => {
-    let raf, frames = 0, last = performance.now(), lastUi = 0, lastExp = 0, lastSample = 0, deadFrames = 0
+    let raf, frames = 0, last = performance.now(), lastUi = 0, lastExp = 0, lastSample = 0, deadFrames = 0, lastT = 0, lastTrkUi = 0
     const loop = t => {
       const v = videoRef.current, r = rendererRef.current, S = cfg.current
       if (v && r && v.readyState >= 2) {
@@ -429,8 +434,13 @@ export default function App() {
           sharp = Math.min(1.6, 0.25 + st.n * 0.05)
           if ((st.n & 7) === 0 || a.lost) setSrFrames(Math.min(st.n, 40))
         }
-        const g = r.render(v, { mode: S.mode, gain: Math.pow(2, S.ev), denoise: S.denoise, zoom: S.zoom, edge: S.edge, mirror: S.mirror, time: t / 1000, shift, sharp, exposure: S.agc ? expRef.current : 1, dce: S.dce, bsp: S.bsp, grain: S.grain })
-        if (g) geomRef.current = g
+        // TRACK: ease the digital camera toward the locked target, or back home
+        const geo = geomRef.current, dt = lastT ? Math.min(100, t - lastT) : 16
+        lastT = t
+        const cam = camRef.current = followCamera(camRef.current, S.track ? trkRef.current : null, dt,
+          { userZoom: S.zoom, mirror: S.mirror, sx: geo.sx, sy: geo.sy })
+        const g = r.render(v, { mode: S.mode, gain: Math.pow(2, S.ev), denoise: S.denoise, zoom: cam.z, pan: [cam.px, cam.py], edge: S.edge, mirror: S.mirror, time: t / 1000, shift, sharp, exposure: S.agc ? expRef.current : 1, dce: S.dce, bsp: S.bsp, grain: S.grain })
+        if (g) geomRef.current = { ...g, pan: [cam.px, cam.py], zoom: cam.z }
         else if (v.readyState >= 2 && r.isLost?.()) {
           // silent context death — the event does not always fire
           if (++deadFrames > 20) { deadFrames = 0; setGlEpoch(n => n + 1) }
@@ -452,6 +462,12 @@ export default function App() {
           }
           if (S.needMotion) {
             if (S.sentry && m.frac > 0.006 + (1 - S.sens) * 0.02 && m.boxes.length) trigger('motion')
+            if (S.track) {
+              const prev = trkRef.current.state
+              trkRef.current = trackerRef.current.update(m.boxes || [], t)
+              if (prev === 'search' && trkRef.current.state === 'locked') navigator.vibrate?.(40)
+              if (t - lastTrkUi > 100 || prev !== trkRef.current.state) { lastTrkUi = t; setTrk(trkRef.current) }
+            }
             if (t - lastUi > 200) { lastUi = t; setMotion(m) }
           }
         }
@@ -516,10 +532,11 @@ export default function App() {
     // Render the still at the sensor's true crop resolution rather than
     // reading back the screen-sized preview buffer.
     if (r?.captureFull && v?.videoWidth) {
-      const size = captureSize(c.width, c.height, v.videoWidth, v.videoHeight, cfg.current.zoom)
+      const cam = camRef.current   // shoot what's framed on screen, including a TRACK follow
+      const size = captureSize(c.width, c.height, v.videoWidth, v.videoHeight, cam.z)
       const big = r.captureFull(v, {
         mode: cfg.current.mode, gain: Math.pow(2, cfg.current.ev),
-        denoise: cfg.current.denoise, zoom: cfg.current.zoom, edge: cfg.current.edge,
+        denoise: cfg.current.denoise, zoom: cam.z, pan: [cam.px, cam.py], edge: cfg.current.edge,
         mirror: cfg.current.mirror, time: performance.now() / 1000, sharp: 0,
         exposure: cfg.current.agc ? expRef.current : 1, bsp: cfg.current.bsp, grain: cfg.current.grain,
       }, size, { frames: cfg.current.denoise > 0.4 ? 6 : 3 })
@@ -632,7 +649,7 @@ export default function App() {
 
   // ── overlay geometry ──
   const box = (x, y, w, h) => {
-    const G = { ...geomRef.current, zoom, mirror }
+    const G = { zoom, ...geomRef.current, mirror }   // live zoom + pan, TRACK included
     const [ax, ay] = videoToScreen(x, y, G), [bx, by] = videoToScreen(x + w, y + h, G)
     const l = Math.max(0, Math.min(ax, bx)), t = Math.max(0, Math.min(ay, by))
     const r = Math.min(1, Math.max(ax, bx)), b = Math.min(1, Math.max(ay, by))
@@ -663,10 +680,28 @@ export default function App() {
         )}
 
         {/* motion boxes */}
-        {!ai && motion.boxes.map((b, i) => {
+        {!ai && !(track && trk.box) && motion.boxes.map((b, i) => {
           const s = box(b.x, b.y, b.w, b.h); if (!s) return null
           return <div key={i} style={{ position: 'absolute', ...s, border: `2px solid ${i ? `${color}99` : color}`, borderRadius: 4, pointerEvents: 'none', boxShadow: i ? 'none' : `0 0 12px ${color}88` }} />
         })}
+
+        {/* TRACK reticle */}
+        {track && trk.box && (() => {
+          const s = box(trk.box.x, trk.box.y, trk.box.w, trk.box.h); if (!s) return null
+          const c = trk.state === 'locked' ? '#ff3b5c' : '#ffb347', arm = 'max(14px, 22%)'
+          const corner = (pos) => <span style={{ position: 'absolute', width: arm, height: arm, borderColor: c, borderStyle: 'solid', borderWidth: 0, ...pos }} />
+          return (
+            <div style={{ position: 'absolute', ...s, pointerEvents: 'none', filter: `drop-shadow(0 0 6px ${c})`, transition: 'all .1s linear' }}>
+              {corner({ left: 0, top: 0, borderLeftWidth: 3, borderTopWidth: 3 })}
+              {corner({ right: 0, top: 0, borderRightWidth: 3, borderTopWidth: 3 })}
+              {corner({ left: 0, bottom: 0, borderLeftWidth: 3, borderBottomWidth: 3 })}
+              {corner({ right: 0, bottom: 0, borderRightWidth: 3, borderBottomWidth: 3 })}
+              <span style={{ position: 'absolute', left: '50%', top: '50%', width: 10, height: 10, marginLeft: -5, marginTop: -5, border: `2px solid ${c}`, borderRadius: '50%' }} />
+              <span style={{ position: 'absolute', top: -24, left: 0, background: c, color: '#000', fontFamily: FONT, fontSize: 12, fontWeight: 800,
+                padding: '2px 7px', borderRadius: 4, letterSpacing: 1, whiteSpace: 'nowrap' }}>{trk.state === 'locked' ? '⌖ LOCKED' : '⌖ HOLDING'}</span>
+            </div>
+          )
+        })()}
 
         {/* AI detections */}
         {ai && dets.map((d, i) => {
@@ -740,6 +775,11 @@ export default function App() {
         {agc && <Chip>AGC {expShow.toFixed(1)}×</Chip>}
         {zoom > 1.01 && <Chip>{zoom.toFixed(1)}×{hwZoom && hwZoom.value > 1.01 ? ' OPT' : ''}</Chip>}
         <Chip>{fps} FPS</Chip>
+        {track && (trk.state === 'search'
+          ? <Chip>⌖ SEARCHING FOR MOVEMENT</Chip>
+          : <button onClick={() => { trackerRef.current.reset(); trkRef.current = { state: 'search', box: null }; setTrk(trkRef.current); say('Lock released — searching') }}
+              style={{ background: 'rgba(255,59,92,.9)', color: '#000', border: 'none', borderRadius: 8, padding: '5px 10px', fontFamily: FONT, fontSize: 12, fontWeight: 800, letterSpacing: 1 }}>
+              ⌖ {trk.state === 'locked' ? 'LOCKED' : 'HOLDING'} · TAP TO RELEASE</button>)}
         {gps && <Chip>📍 ±{Math.round(gps.acc)}m</Chip>}
         {sr && <Chip>🔬 {srFrames < 32 ? `SUPER-RES ${Math.round(srFrames / 32 * 100)}% · HOLD STILL` : 'SUPER-RES READY'}</Chip>}
       </div>
@@ -807,6 +847,10 @@ export default function App() {
             <Tool icon="◎" label="AI" c="#7dff9a" on={ai} onClick={() => setAi(a => !a)} />
             <Tool icon="🛡" label="SENTRY" c="#ff3b5c" on={sentry} onClick={() => { setSentry(x => !x); say(sentry ? 'Sentry disarmed' : 'Sentry armed — records on motion') }} />
             <Tool icon="⧉" label="DUAL" c="#c89bff" on={dual} onClick={() => { setDual(d => !d); if (!dual) say('Starting second camera…') }} />
+            <Tool icon="⌖" label="TRACK" c="#ff3b5c" on={track} onClick={() => {
+              trackerRef.current.reset(); trkRef.current = { state: 'search', box: null }; setTrk(trkRef.current)
+              setTrack(x => !x); say(track ? 'Tracking off' : 'Tracking — locks onto the first thing that moves')
+            }} />
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <Tool icon="🔬" label="SUPER-RES" c="#ffaaff" on={sr} onClick={() => { setSr(x => !x); if (!sr) say('Super-res — hold the phone still') }} />
@@ -960,6 +1004,7 @@ export default function App() {
       {sheet === 'help' && (
         <Sheet title="FIELD GUIDE" color={color} onClose={() => setSheet(null)}>
           {[
+            ['Track', 'Tap TRACK. The first thing that moves gets a red reticle, and the view zooms in and pans to keep it centred while it moves. If it stops or hides, the reticle holds for about 3 seconds. Tap the LOCKED chip to release it and lock onto something else.'],
             ['Gestures', 'Swipe left/right on the view to change mode. Swipe up/down to change exposure. Pinch to zoom. Double-tap to reset zoom.'],
             ['Seeing in the dark', 'Use NIGHT and raise exposure. Noise reduction blends recent frames on the GPU — hold steady for the cleanest image. For stars and extreme darkness use ASTRO and brace the phone.'],
             ['Thermal modes', 'THERMAL, WHT-HOT, BLK-HOT, RAINBOW and ARCTIC map brightness to false color. Phone cameras see light, not heat — these are visualizations, not real thermal imaging.'],
