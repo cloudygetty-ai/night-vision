@@ -68,7 +68,13 @@ void main(){
     d += abs(Lq(texture(uCur, uv + vec2(0., sv.y)).rgb) - Lq(texture(uPrev, vFbo + vec2(0., st.y)).rgb));
     d += abs(Lq(texture(uCur, uv - vec2(0., sv.y)).rgb) - Lq(texture(uPrev, vFbo - vec2(0., st.y)).rgb));
     d *= .2;
-    float m = smoothstep(uNoise * .9, uNoise * 3.3, d);
+    // d is measured on the RAW video, before any gain is applied, so the noise
+    // it is compared with must be raw-domain too: a read-noise floor plus shot
+    // noise, which grows with the square root of the signal. (Scaling this by
+    // the applied gain, as 15.15 did, put the threshold above real motion in
+    // the dark: everything counted as still and smeared for seconds.)
+    float thr = uNoise + .03 * sqrt(max(Lq(p), 0.));
+    float m = smoothstep(thr, thr * 2., d);
     a = mix(uAlphaStatic, uAlpha, m);
   }
   o = vec4(mix(p, c, a), 1.);
@@ -476,12 +482,14 @@ export function createRenderer(canvas, opts = {}) {
     gl.uniform1i(acc.u.uCur, 0); gl.uniform1i(acc.u.uPrev, 1)
     const aMove = fresh ? 1 : Math.max(0.04, 1 - o.denoise)
     // Average far harder where nothing is moving. RAW keeps its single frame.
-    const aStat = (fresh || !o.denoise) ? aMove : Math.max(0.03, aMove * 0.18)
+    // Kept to ~2.5× the moving rate: phone video runs as low as 7 fps, where
+    // a deeper still-area average lags visibly whenever motion is misjudged.
+    const aStat = (fresh || !o.denoise) ? aMove : Math.max(0.08, aMove * 0.4)
     gl.uniform1f(acc.u.uAlpha, aMove)
     gl.uniform1f(acc.u.uAlphaStatic, aStat)
-    // Sensor noise grows with the gain being applied, so the threshold that
-    // separates noise from motion has to grow with it too.
-    gl.uniform1f(acc.u.uNoise, Math.min(0.2, 0.012 * Math.max(1, (o.gain || 1) * (o.exposure || 1))))
+    // Raw-domain read-noise floor; the shader adds the signal-dependent part.
+    // Independent of gain/exposure: both are applied after this pass.
+    gl.uniform1f(acc.u.uNoise, 0.004)
     gl.uniform2f(acc.u.uAccRes, W, H)
     gl.uniform1f(acc.u.uMirror, o.mirror ? 1 : 0)
     gl.uniform2f(acc.u.uScale, sx, sy)
