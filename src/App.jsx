@@ -464,11 +464,11 @@ export default function App() {
             if (S.sentry && m.frac > 0.006 + (1 - S.sens) * 0.02 && m.boxes.length) trigger('motion')
             if (S.track) {
               const prev = trkRef.current.state
-              trkRef.current = trackerRef.current.update(m.boxes || [], t)
+              trkRef.current = trackerRef.current.update(m.boxes || [], t, m)   // m.stale / m.panning steer it
               if (prev === 'search' && trkRef.current.state === 'locked') navigator.vibrate?.(40)
               if (t - lastTrkUi > 100 || prev !== trkRef.current.state) { lastTrkUi = t; setTrk(trkRef.current) }
             }
-            if (t - lastUi > 200) { lastUi = t; setMotion(m) }
+            if (!m.stale && t - lastUi > 200) { lastUi = t; setMotion(m) }
           }
         }
         const rr = recRef.current

@@ -387,6 +387,13 @@ export function analyzeMotion(cur, prev, sensitivity = 0.6, opts = {}) {
   return { frac: changed / n, boxes: boxes.slice(0, 5), panning: false }
 }
 
+// Identical downsampled frames = the camera hasn't delivered a new one (live
+// sensor noise makes a genuinely new frame differ somewhere)
+export function sameFrame(a, b) {
+  for (let i = 0; i < a.length; i += 3) if (a[i] !== b[i]) return false
+  return true
+}
+
 export function createMotion() {
   const c = document.createElement('canvas'); c.width = MOTION_W; c.height = MOTION_H
   const ctx = c.getContext('2d', { willReadFrequently: true })
@@ -397,6 +404,10 @@ export function createMotion() {
     const d = ctx.getImageData(0, 0, MOTION_W, MOTION_H).data
     for (let i = 0, j = 0; j < cur.length; i += 4, j++) cur[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8
     if (!prev) { prev = new Uint8Array(cur); return { frac: 0, boxes: [], panning: false, luma: cur } }
+    // In low light the camera delivers fewer frames (~7 fps) than we sample
+    // (~10 Hz). Comparing a frame with itself would report "nothing moved";
+    // say instead that there's no news, so trackers don't read it as a loss.
+    if (sameFrame(cur, prev)) return { frac: 0, boxes: [], panning: false, luma: cur, stale: true }
     const out = analyzeMotion(cur, prev, sensitivity)
     prev.set(cur)
     out.luma = cur
